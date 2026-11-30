@@ -59,6 +59,8 @@ class TfliteFruitAnalysisEngine(
     private var letterboxPixels: IntArray? = null
     private var sharedInputBuffer: ByteBuffer? = null
     private var sharedFloatView: FloatBuffer? = null
+    private var diseaseInputBuffer: ByteBuffer? = null
+    private var diseaseFloatView: FloatBuffer? = null
     private var sharedFloatArray: FloatArray? = null
 
     private var countOutBuf: ByteBuffer? = null
@@ -108,6 +110,11 @@ class TfliteFruitAnalysisEngine(
                 val buf = ByteBuffer.allocateDirect(neededFloats * 4).order(ByteOrder.nativeOrder())
                 sharedInputBuffer = buf
                 sharedFloatView = buf.asFloatBuffer()
+            }
+            if (diseaseInputBuffer == null) {
+                val buf = ByteBuffer.allocateDirect(neededFloats * 4).order(ByteOrder.nativeOrder())
+                diseaseInputBuffer = buf
+                diseaseFloatView = buf.asFloatBuffer()
             }
             if (sharedFloatArray == null) {
                 sharedFloatArray = FloatArray(neededFloats)
@@ -191,17 +198,21 @@ class TfliteFruitAnalysisEngine(
             floatView.put(fArr)
             inputBuf.rewind()
 
+            val dInputBuf = diseaseInputBuffer!!
+            val dFloatView = diseaseFloatView!!
+            dFloatView.rewind()
+            dFloatView.put(fArr)
+            dInputBuf.rewind()
+
             val cOutBuf = countOutBuf!!
             val dOutBuf = diseaseOutBuf!!
-            val dReadBuf = inputBuf.asReadOnlyBuffer().order(ByteOrder.nativeOrder())
-            dReadBuf.rewind()
             dOutBuf.rewind()
             cOutBuf.rewind()
 
             // Executa contagem na workerExecutor e doença na sua thread proprietária (em paralelo quando 6+ núcleos)
             if (Runtime.getRuntime().availableProcessors() >= 6) {
                 val diseaseFuture = diseaseWorkerExecutor.submit {
-                    diseaseInterpreter!!.run(dReadBuf, dOutBuf)
+                    diseaseInterpreter!!.run(dInputBuf, dOutBuf)
                 }
                 try {
                     countInterpreter!!.run(inputBuf, cOutBuf)
@@ -211,7 +222,7 @@ class TfliteFruitAnalysisEngine(
             } else {
                 countInterpreter!!.run(inputBuf, cOutBuf)
                 diseaseWorkerExecutor.submit {
-                    diseaseInterpreter!!.run(dReadBuf, dOutBuf)
+                    diseaseInterpreter!!.run(dInputBuf, dOutBuf)
                 }.get()
             }
 
@@ -403,8 +414,8 @@ class TfliteFruitAnalysisEngine(
         val lbBitmap = letterboxBitmap ?: return boxes to 0
         val pixels = letterboxPixels ?: return boxes to 0
         val fArr = sharedFloatArray ?: return boxes to 0
-        val floatView = sharedFloatView ?: return boxes to 0
-        val inputBuf = sharedInputBuffer ?: return boxes to 0
+        val dFloatView = diseaseFloatView ?: return boxes to 0
+        val dInputBuf = diseaseInputBuffer ?: return boxes to 0
         val canvasGeometry = LetterboxGeometry.compute(inputSize, inputSize, inputSize)
         val canvas = Canvas(lbBitmap)
         val mutable = boxes.toMutableList()
@@ -480,12 +491,12 @@ class TfliteFruitAnalysisEngine(
                 fArr[outIdx++] = FLOAT_NORM_LUT[(px shr 8) and 0xFF]
                 fArr[outIdx++] = FLOAT_NORM_LUT[px and 0xFF]
             }
-            floatView.rewind()
-            floatView.put(fArr)
-            inputBuf.rewind()
+            dFloatView.rewind()
+            dFloatView.put(fArr)
+            dInputBuf.rewind()
             dOutBuf.rewind()
             diseaseWorkerExecutor.submit {
-                diseaseInterpreter.run(inputBuf, dOutBuf)
+                diseaseInterpreter.run(dInputBuf, dOutBuf)
             }.get()
 
             copyFlatBufferToMatrix(dOutFloatView, dOutMatrix)
@@ -587,6 +598,8 @@ class TfliteFruitAnalysisEngine(
         letterboxPixels = null
         sharedInputBuffer = null
         sharedFloatView = null
+        diseaseInputBuffer = null
+        diseaseFloatView = null
         sharedFloatArray = null
         countOutBuf = null
         countOutFloatView = null
@@ -644,17 +657,51 @@ class TfliteFruitAnalysisEngine(
             if (interp.outputTensorCount != 1 || interp.getInputTensor(0).dataType() != DataType.FLOAT32) {
                 throw IllegalStateException("Modelo não elegível para GPU")
             }
-            val inBuf = ByteBuffer.allocateDirect(interp.getInputTensor(0).numBytes()).order(ByteOrder.nativeOrder())
-            val outBuf = ByteBuffer.allocateDirect(interp.getOutputTensor(0).numBytes()).order(ByteOrder.nativeOrder())
+            val inTensor = interp.getInputTensor(0)
+            val outTensor = interp.getOutputTensor(0)
+            val inBuf = ByteBuffer.allocateDirect(inTensor.numBytes()).order(ByteOrder.nativeOrder())
+            val outBuf = ByteBuffer.allocateDirect(outTensor.numBytes()).order(ByteOrder.nativeOrder())
+            // Popula entrada sintética não-nula para detectar shaders GPU quebrados ou zerados
+            val inFloatView = inBuf.asFloatBuffer()
+            val inFloatCount = inTensor.numBytes() / 4
+            for (k in 0 until inFloatCount) {
+                inFloatView.put((k % 251) / 255f)
+            }
+            inBuf.rewind()
             interp.run(inBuf, outBuf) // Aquecimento
             inBuf.rewind()
             outBuf.rewind()
             val t0 = System.nanoTime()
             interp.run(inBuf, outBuf)
             val warmMs = (System.nanoTime() - t0) / 1_000_000L
-            Log.i("CacaoML", "GPU warm-up $assetName: ${warmMs}ms")
-            if (warmMs > DetectionConfig.GPU_MAX_WARM_FRAME_MS) {
-                throw IllegalStateException("GPU lenta (${warmMs}ms)")
+
+            val outFloatView = outBuf.asFloatBuffer()
+            val totalOutFloats = outTensor.numBytes() / 4
+            val outShape = outTensor.shape()
+            val rowCount = outShape.getOrNull(1) ?: 0
+            val colCount = outShape.getOrNull(2) ?: 0
+            var hasNonZeroBox = false
+            var hasNonZeroClass = false
+            outFloatView.rewind()
+            for (idx in 0 until totalOutFloats) {
+                val v = outFloatView.get()
+                if (v.isNaN() || v.isInfinite()) {
+                    throw IllegalStateException("Saída GPU inválida (NaN/Inf)")
+                }
+                if (kotlin.math.abs(v) > 1e-4f) {
+                    val isClassIdx = if (rowCount in 5..12 && colCount > 100) {
+                        (idx / colCount) >= 4
+                    } else if (colCount in 5..12 && rowCount > 100) {
+                        (idx % colCount) >= 4
+                    } else {
+                        true
+                    }
+                    if (isClassIdx) hasNonZeroClass = true else hasNonZeroBox = true
+                }
+            }
+            Log.i("CacaoML", "GPU warm-up $assetName: ${warmMs}ms boxOk=$hasNonZeroBox clsOk=$hasNonZeroClass")
+            if (warmMs > DetectionConfig.GPU_MAX_WARM_FRAME_MS || !hasNonZeroBox || !hasNonZeroClass) {
+                throw IllegalStateException("GPU inválida/lenta (${warmMs}ms box=$hasNonZeroBox cls=$hasNonZeroClass)")
             }
             prefs.edit().remove(guardKey).commit()
             LoadedModel(interp, delegate, isGpu = true)
