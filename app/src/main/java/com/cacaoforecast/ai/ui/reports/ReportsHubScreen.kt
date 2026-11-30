@@ -79,7 +79,7 @@ fun ReportsHubScreen(
                     onClick = { selectedSubTab = 0 },
                     text = {
                         Text(
-                            text = "Parcial",
+                            text = "Resumo",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -90,7 +90,7 @@ fun ReportsHubScreen(
                     onClick = { selectedSubTab = 1 },
                     text = {
                         Text(
-                            text = "Cumulativo",
+                            text = "Parcial",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -101,7 +101,7 @@ fun ReportsHubScreen(
                     onClick = { selectedSubTab = 2 },
                     text = {
                         Text(
-                            text = "Painel",
+                            text = "Cumulativo",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -110,7 +110,35 @@ fun ReportsHubScreen(
             }
 
             when (selectedSubTab) {
-                0 -> TabularReportContent(
+                0 -> HarvestDashboardContent(
+                    farms = farms,
+                    filters = filters,
+                    report = report,
+                    isGeneratingPdf = isGeneratingPdf,
+                    onSelectFarm = { viewModel.selectFarm(it) },
+                    onSelectPeriod = { s, e, l -> viewModel.selectPeriod(s, e, l) },
+                    onSelectBasis = { viewModel.selectBasis(it) },
+                    onOpenPlotHistory = onOpenPlotHistory,
+                    onShareWhatsApp = {
+                        viewModel.generatePdf { file, caption ->
+                            ReportShareHelper.sharePdfToWhatsApp(context, file, caption)
+                        }
+                    },
+                    onShareGenericPdf = {
+                        viewModel.generatePdf { file, caption ->
+                            ReportShareHelper.shareFileGeneric(
+                                context = context,
+                                file = file,
+                                mimeType = "application/pdf",
+                                chooserTitle = "Compartilhar / Salvar Relatório PDF",
+                                caption = caption
+                            )
+                        }
+                    },
+                    onNavigateToFarms = onNavigateToFarms
+                )
+
+                1 -> TabularReportContent(
                     farms = farms,
                     plots = plots,
                     filters = filters,
@@ -152,7 +180,7 @@ fun ReportsHubScreen(
                     onNavigateToFarms = onNavigateToFarms
                 )
 
-                1 -> CumulativePlaceholderContent(
+                else -> CumulativePlaceholderContent(
                     farms = farms,
                     selectedFarmId = filters.selectedFarmId ?: farms.firstOrNull()?.id,
                     plots = plots,
@@ -182,17 +210,6 @@ fun ReportsHubScreen(
                             )
                         }
                     }
-                )
-
-                else -> HarvestDashboardContent(
-                    farms = farms,
-                    filters = filters,
-                    report = report,
-                    onSelectFarm = { viewModel.selectFarm(it) },
-                    onSelectPeriod = { s, e, l -> viewModel.selectPeriod(s, e, l) },
-                    onSelectBasis = { viewModel.selectBasis(it) },
-                    onOpenPlotHistory = onOpenPlotHistory,
-                    onNavigateToFarms = onNavigateToFarms
                 )
             }
         }

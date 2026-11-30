@@ -239,29 +239,29 @@ fun TabularReportContent(
             }
         }
 
-        // Toggle Critério: Safra Líquida Sadia (NFS) vs Potencial Bruto (NFT)
+        // Toggle Critério: Só Cacau Bom (NFS) vs Tudo no Pé (NFT)
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             SegmentedButton(
                 selected = filters.basis == ProductionBasis.NET_HEALTHY_NFS,
                 onClick = { onSelectBasis(ProductionBasis.NET_HEALTHY_NFS) },
                 shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
             ) {
-                Text("Líquida Sadia (NFS)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Só Cacau Bom", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             SegmentedButton(
                 selected = filters.basis == ProductionBasis.GROSS_TOTAL_NFT,
                 onClick = { onSelectBasis(ProductionBasis.GROSS_TOTAL_NFT) },
                 shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
             ) {
-                Text("Potencial Bruto (NFT)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Tudo no Pé", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
 
         Text(
             text = if (filters.basis == ProductionBasis.GROSS_TOTAL_NFT) {
-                "Fórmula ativa (Potencial Total): Produção = ((NFT / NPF) × NPT) / FA"
+                "Contando todos os frutos da árvore (sadios + doentes)"
             } else {
-                "Fórmula ativa (Colheita Sadia): Produção = ((NFS / NPF) × NPT) / FA"
+                "Contando apenas frutos sadios (pronto p/ colheita e venda)"
             },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -293,29 +293,29 @@ fun TabularReportContent(
                 DiseaseSeverity.CONTROLLED -> SeverityControlledGreen
             }
 
-            // Faixa de 3 KPIs Executivos
+            // Faixa de 3 KPIs Compactos (sem corte em telas 360dp)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 KpiStatCard(
-                    label = if (report.basis == ProductionBasis.NET_HEALTHY_NFS) "Safra Líquida" else "Potencial Bruto",
+                    label = "Colheita",
                     value = String.format(ptBr, "%.1f @", f.totalProducaoExibidaArrobas),
-                    subtitle = "${f.totalPlotsEvaluated} de ${f.totalActivePlotsInFarm} roças",
+                    subtitle = "${f.totalPlotsEvaluated}/${f.totalActivePlotsInFarm} roças",
                     accentColor = CacaoForestPrimary,
                     modifier = Modifier.weight(1f)
                 )
                 KpiStatCard(
-                    label = "Produtividade",
+                    label = "Média/ha",
                     value = String.format(ptBr, "%.1f @/ha", f.produtividadeConsolidadaPorHa),
-                    subtitle = String.format(ptBr, "%.2f ha aval.", f.totalAreaHa),
+                    subtitle = String.format(ptBr, "%.1f ha", f.totalAreaHa),
                     accentColor = CacaoGoldAccent,
                     modifier = Modifier.weight(1f)
                 )
                 KpiStatCard(
-                    label = "Perda Média",
+                    label = "Perdas",
                     value = String.format(ptBr, "%.1f%%", f.perdasPonderadasPct),
-                    subtitle = String.format(ptBr, "-%.1f @ perdidas", f.totalPerdaArrobas),
+                    subtitle = String.format(ptBr, "-%.1f @", f.totalPerdaArrobas),
                     accentColor = totalLossColor,
                     modifier = Modifier.weight(1f)
                 )

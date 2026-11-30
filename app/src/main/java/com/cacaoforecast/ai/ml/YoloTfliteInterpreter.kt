@@ -54,7 +54,7 @@ data class DecodedYoloBox(
 
 object YoloTfliteInterpreter {
 
-    const val INPUT_SIZE = 640
+    const val INPUT_SIZE = DetectionConfig.INPUT_SIZE
     const val DEFAULT_ANCHORS = 8400
 
     /** Ordem canônica fixa das 4 classes do modelo CEPEC (`detector_doenca.tflite`). */
@@ -109,8 +109,8 @@ object YoloTfliteInterpreter {
 
         val nmsBoxes = nmsMultiClasse(
             boxes = candidates,
-            iouMesmaClasse = 0.45f,
-            iouEntreClasses = 0.55f
+            iouMesmaClasse = DetectionConfig.NMS_IOU_SAME_CLASS,
+            iouEntreClasses = DetectionConfig.NMS_IOU_CROSS_CLASS
         ).take(maxResults.coerceAtLeast(1))
 
         val imgW = geometry.srcWidth.toFloat()

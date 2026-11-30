@@ -213,22 +213,22 @@ fun CumulativePlaceholderContent(
                 onClick = { onSelectBasis(ProductionBasis.NET_HEALTHY_NFS) },
                 shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
             ) {
-                Text("Líquida Sadia (NFS)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Só Cacau Bom", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             SegmentedButton(
                 selected = basis == ProductionBasis.GROSS_TOTAL_NFT,
                 onClick = { onSelectBasis(ProductionBasis.GROSS_TOTAL_NFT) },
                 shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
             ) {
-                Text("Potencial Bruto (NFT)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Tudo no Pé", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
 
         Text(
             text = if (basis == ProductionBasis.GROSS_TOTAL_NFT) {
-                "Fórmula ativa (Potencial Total): Produção = ((NFT / NPF) × NPT) / FA"
+                "Contando todos os frutos da árvore (sadios + doentes)"
             } else {
-                "Fórmula ativa (Colheita Sadia): Produção = ((NFS / NPF) × NPT) / FA"
+                "Contando apenas frutos sadios (pronto p/ colheita e venda)"
             },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant

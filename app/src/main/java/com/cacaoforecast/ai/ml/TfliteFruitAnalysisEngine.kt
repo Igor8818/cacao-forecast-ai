@@ -15,7 +15,10 @@ import com.cacaoforecast.ai.domain.ml.FruitHealthCategory
 import com.cacaoforecast.ai.domain.ml.PlantPhotoAnalysisResult
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
+import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.gpu.CompatibilityList
+import org.tensorflow.lite.gpu.GpuDelegate
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -23,10 +26,14 @@ import java.nio.FloatBuffer
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
- * Motor de inferência TFLite session-scoped em thread dedicada (`cacao-ml-worker`),
- * com buffer 640x640 compartilhado entre `detector.tflite` e `detector_doenca.tflite`.
+ * Motor de inferência TFLite session-scoped com:
+ * - Afinidade estrita de thread (`workerExecutor` para contagem, `diseaseWorkerExecutor` para doença);
+ * - Execução paralela em CPUs 6+ núcleos via `asReadOnlyBuffer()` sem alocação extra;
+ * - Buffers nativos `DirectByteBuffer` na entrada e na saída (zero reflexão JNI por frame);
+ * - Aceleração opcional por GPU (`GpuDelegate`) com guarda contra falhas e fallback XNNPACK.
  */
 class TfliteFruitAnalysisEngine(
     private val context: Context
@@ -36,12 +43,17 @@ class TfliteFruitAnalysisEngine(
         Thread(runnable, "cacao-ml-worker").apply { isDaemon = true }
     }
     private val workerDispatcher = workerExecutor.asCoroutineDispatcher()
+
     private val diseaseWorkerExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "cacao-ml-disease-worker").apply { isDaemon = true }
     }
 
     private var countInterpreter: Interpreter? = null
     private var diseaseInterpreter: Interpreter? = null
+    private var countGpuDelegate: GpuDelegate? = null
+    private var diseaseGpuDelegate: GpuDelegate? = null
+    private var countIsGpu: Boolean = false
+    private var diseaseIsGpu: Boolean = false
 
     private var letterboxBitmap: Bitmap? = null
     private var letterboxPixels: IntArray? = null
@@ -49,8 +61,15 @@ class TfliteFruitAnalysisEngine(
     private var sharedFloatView: FloatBuffer? = null
     private var sharedFloatArray: FloatArray? = null
 
-    private var countOutput: Array<Array<FloatArray>>? = null
-    private var diseaseOutput: Array<Array<FloatArray>>? = null
+    private var countOutBuf: ByteBuffer? = null
+    private var countOutFloatView: FloatBuffer? = null
+    private var countOutMatrix: Array<FloatArray>? = null
+    private var countOutShape: IntArray = intArrayOf(1, 5, YoloTfliteInterpreter.DEFAULT_ANCHORS)
+
+    private var diseaseOutBuf: ByteBuffer? = null
+    private var diseaseOutFloatView: FloatBuffer? = null
+    private var diseaseOutMatrix: Array<FloatArray>? = null
+    private var diseaseOutShape: IntArray = intArrayOf(1, 8, YoloTfliteInterpreter.DEFAULT_ANCHORS)
 
     private val letterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
@@ -59,8 +78,21 @@ class TfliteFruitAnalysisEngine(
             if (countInterpreter != null && diseaseInterpreter != null) return@runCatching
 
             val numThreads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
-            countInterpreter = createInterpreter(ASSET_COUNT_MODEL, numThreads)
-            diseaseInterpreter = createInterpreter(ASSET_DISEASE_MODEL, numThreads)
+
+            // Inicia criação do modelo de doença na sua thread proprietária em paralelo
+            val diseaseInitFuture = diseaseWorkerExecutor.submit<LoadedModel> {
+                loadModelOnCurrentThread(DetectionConfig.ASSET_DISEASE_MODEL, numThreads)
+            }
+
+            val countLoaded = loadModelOnCurrentThread(DetectionConfig.ASSET_COUNT_MODEL, numThreads)
+            countInterpreter = countLoaded.interpreter
+            countGpuDelegate = countLoaded.gpuDelegate
+            countIsGpu = countLoaded.isGpu
+
+            val diseaseLoaded = diseaseInitFuture.get()
+            diseaseInterpreter = diseaseLoaded.interpreter
+            diseaseGpuDelegate = diseaseLoaded.gpuDelegate
+            diseaseIsGpu = diseaseLoaded.isGpu
 
             val inputSize = YoloTfliteInterpreter.INPUT_SIZE
             val totalPixels = inputSize * inputSize
@@ -81,13 +113,25 @@ class TfliteFruitAnalysisEngine(
                 sharedFloatArray = FloatArray(neededFloats)
             }
 
-            if (countOutput == null) {
-                val outShape = countInterpreter!!.getOutputTensor(0).shape() // [1, 5, 8400]
-                countOutput = Array(1) { Array(outShape[1]) { FloatArray(outShape[2]) } }
+            if (countOutBuf == null) {
+                val shape = countInterpreter!!.getOutputTensor(0).shape() // [1, 5, 8400]
+                countOutShape = shape
+                val rows = shape[1]
+                val cols = shape[2]
+                val buf = ByteBuffer.allocateDirect(rows * cols * 4).order(ByteOrder.nativeOrder())
+                countOutBuf = buf
+                countOutFloatView = buf.asFloatBuffer()
+                countOutMatrix = Array(rows) { FloatArray(cols) }
             }
-            if (diseaseOutput == null) {
-                val outShape = diseaseInterpreter!!.getOutputTensor(0).shape() // [1, 8, 8400]
-                diseaseOutput = Array(1) { Array(outShape[1]) { FloatArray(outShape[2]) } }
+            if (diseaseOutBuf == null) {
+                val shape = diseaseInterpreter!!.getOutputTensor(0).shape() // [1, 8, 8400]
+                diseaseOutShape = shape
+                val rows = shape[1]
+                val cols = shape[2]
+                val buf = ByteBuffer.allocateDirect(rows * cols * 4).order(ByteOrder.nativeOrder())
+                diseaseOutBuf = buf
+                diseaseOutFloatView = buf.asFloatBuffer()
+                diseaseOutMatrix = Array(rows) { FloatArray(cols) }
             }
         }.onFailure {
             releaseInternal()
@@ -106,200 +150,211 @@ class TfliteFruitAnalysisEngine(
             }
 
             val tStart = System.currentTimeMillis()
-            val bitmap = BitmapExifLoader.loadOrientedBitmap(context, photoUri, maxDim = 1280)
-                ?: error("Não foi possível carregar a foto capturada.")
+            val bitmap = BitmapExifLoader.loadSharedOrientedBitmap(
+                context = context,
+                uri = photoUri,
+                maxDim = DetectionConfig.IMAGE_MAX_DECODE_DIM
+            ) ?: error("Não foi possível carregar a foto capturada.")
 
-            try {
-                val imgW = bitmap.width
-                val imgH = bitmap.height
-                val inputSize = YoloTfliteInterpreter.INPUT_SIZE
-                val geometry = LetterboxGeometry.compute(imgW, imgH, inputSize)
+            val imgW = bitmap.width
+            val imgH = bitmap.height
+            val inputSize = YoloTfliteInterpreter.INPUT_SIZE
+            val geometry = LetterboxGeometry.compute(imgW, imgH, inputSize)
 
-                val lbBitmap = letterboxBitmap!!
-                val canvas = Canvas(lbBitmap)
-                canvas.drawColor(Color.rgb(114, 114, 114))
-                val newW = kotlin.math.round(imgW * geometry.scale).toInt().coerceAtLeast(1)
-                val newH = kotlin.math.round(imgH * geometry.scale).toInt().coerceAtLeast(1)
-                val destRect = RectF(
-                    geometry.padX,
-                    geometry.padY,
-                    geometry.padX + newW,
-                    geometry.padY + newH
-                )
-                canvas.drawBitmap(bitmap, null, destRect, letterboxPaint)
+            val lbBitmap = letterboxBitmap!!
+            val canvas = Canvas(lbBitmap)
+            canvas.drawColor(Color.rgb(114, 114, 114))
+            val newW = kotlin.math.round(imgW * geometry.scale).toInt().coerceAtLeast(1)
+            val newH = kotlin.math.round(imgH * geometry.scale).toInt().coerceAtLeast(1)
+            val destRect = RectF(
+                geometry.padX,
+                geometry.padY,
+                geometry.padX + newW,
+                geometry.padY + newH
+            )
+            canvas.drawBitmap(bitmap, null, destRect, letterboxPaint)
 
-                val pixels = letterboxPixels!!
-                lbBitmap.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+            val pixels = letterboxPixels!!
+            lbBitmap.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
 
-                val fArr = sharedFloatArray!!
-                var outIdx = 0
-                for (px in pixels) {
-                    fArr[outIdx++] = FLOAT_NORM_LUT[(px shr 16) and 0xFF]
-                    fArr[outIdx++] = FLOAT_NORM_LUT[(px shr 8) and 0xFF]
-                    fArr[outIdx++] = FLOAT_NORM_LUT[px and 0xFF]
-                }
-
-                val inputBuf = sharedInputBuffer!!
-                val floatView = sharedFloatView!!
-                floatView.rewind()
-                floatView.put(fArr)
-                inputBuf.rewind()
-
-                val outCount = countOutput!!
-                val outDisease = diseaseOutput!!
-                if (Runtime.getRuntime().availableProcessors() >= 6) {
-                    val diseaseReadBuf = inputBuf.asReadOnlyBuffer().order(ByteOrder.nativeOrder())
-                    diseaseReadBuf.rewind()
-                    val diseaseFuture = diseaseWorkerExecutor.submit {
-                        diseaseInterpreter!!.run(diseaseReadBuf, outDisease)
-                    }
-                    try {
-                        countInterpreter!!.run(inputBuf, outCount)
-                    } finally {
-                        diseaseFuture.get()
-                    }
-                } else {
-                    countInterpreter!!.run(inputBuf, outCount)
-                    inputBuf.rewind()
-                    diseaseInterpreter!!.run(inputBuf, outDisease)
-                }
-
-                val countShape = countInterpreter!!.getOutputTensor(0).shape()
-                val countTransposed = countShape[1] < countShape[2]
-                val countClasses = (minOf(countShape[1], countShape[2]) - 4).coerceAtLeast(1)
-                val decodedCount = YoloTfliteInterpreter.decodeAndNms(
-                    outputMatrix = outCount[0],
-                    numClasses = countClasses,
-                    transposed = countTransposed,
-                    geometry = geometry,
-                    scoreThreshold = countThreshold,
-                    maxResults = maxResults,
-                    letterboxPixels = null,
-                    applyDiseaseColorRefinement = false
-                )
-
-                val diseaseShape = diseaseInterpreter!!.getOutputTensor(0).shape()
-                val diseaseTransposed = diseaseShape[1] < diseaseShape[2]
-                val diseaseClasses = (minOf(diseaseShape[1], diseaseShape[2]) - 4).coerceAtLeast(1)
-                val rawMaxDiseaseProbs = computeMaxDiseaseProbs(
-                    matrix = outDisease[0],
-                    numClasses = diseaseClasses,
-                    transposed = diseaseTransposed
-                )
-                val decodedDisease = YoloTfliteInterpreter.decodeAndNms(
-                    outputMatrix = outDisease[0],
-                    numClasses = diseaseClasses,
-                    transposed = diseaseTransposed,
-                    geometry = geometry,
-                    scoreThreshold = diseaseThreshold.coerceAtMost(0.16f),
-                    maxResults = maxResults,
-                    letterboxPixels = pixels,
-                    applyDiseaseColorRefinement = true
-                )
-
-                val countingInputs = decodedCount.map {
-                    DualModelFusionProcessor.FusionBoxInput(
-                        normLeft = it.normLeft,
-                        normTop = it.normTop,
-                        normRight = it.normRight,
-                        normBottom = it.normBottom,
-                        category = FruitHealthCategory.SADIO,
-                        confidence = it.confidence
-                    )
-                }
-                val diseaseInputs = decodedDisease.map {
-                    DualModelFusionProcessor.FusionBoxInput(
-                        normLeft = it.normLeft,
-                        normTop = it.normTop,
-                        normRight = it.normRight,
-                        normBottom = it.normBottom,
-                        category = it.category,
-                        confidence = it.confidence
-                    )
-                }
-
-                val initialFused = DualModelFusionProcessor.fuse(
-                    countingBoxes = countingInputs,
-                    diseaseBoxes = diseaseInputs,
-                    iouMinimo = 0.20f,
-                    diseaseMinConfidence = diseaseThreshold,
-                    maxResults = maxResults,
-                    cropFallbackClassifier = { box ->
-                        CacaoColorHeuristics.classificarRecorteDoencaCacau(
-                            bitmap,
-                            RectF(
-                                box.normLeft * imgW,
-                                box.normTop * imgH,
-                                box.normRight * imgW,
-                                box.normBottom * imgH
-                            )
-                        )
-                    }
-                )
-
-                val globalPassMs = (System.currentTimeMillis() - tStart).coerceAtLeast(1L)
-                val mosaicStartMs = System.currentTimeMillis()
-                val (fusedBoxes, mosaicPromoted) = refineHealthyBoxesWithDiseaseMosaic(
-                    bitmap = bitmap,
-                    boxes = initialFused,
-                    diseaseInterpreter = diseaseInterpreter!!,
-                    outDisease = outDisease,
-                    diseaseClasses = diseaseClasses,
-                    diseaseTransposed = diseaseTransposed,
-                    scoreThreshold = diseaseThreshold.coerceAtMost(0.16f),
-                    globalPassMs = globalPassMs
-                )
-                val mosaicMs = (System.currentTimeMillis() - mosaicStartMs).coerceAtLeast(0L)
-
-                val countHealthy = fusedBoxes.count { !it.category.isDiseased }
-                val countPodridao = fusedBoxes.count { it.category == FruitHealthCategory.PODRIDAO_PARDA }
-                val countMoniliase = fusedBoxes.count { it.category == FruitHealthCategory.MONILIASE }
-                val countVassoura = fusedBoxes.count { it.category == FruitHealthCategory.VASSOURA_BRUXA }
-                val countDiseased = countPodridao + countMoniliase + countVassoura
-                val elapsed = (System.currentTimeMillis() - tStart).coerceAtLeast(1L)
-
-                runCatching {
-                    Log.i(
-                        "CacaoML",
-                        String.format(
-                            java.util.Locale.US,
-                            "img=%dx%d countDet=%d globalDisDet=%d rawMax=[PP=%.2f, MO=%.2f, SA=%.2f, VB=%.2f] mosaicPromoted=%d final=[SA=%d, PP=%d, MO=%d, VB=%d] globalMs=%d mosaicMs=%d ms=%d",
-                            imgW,
-                            imgH,
-                            decodedCount.size,
-                            decodedDisease.size,
-                            rawMaxDiseaseProbs[0],
-                            rawMaxDiseaseProbs[1],
-                            rawMaxDiseaseProbs[2],
-                            rawMaxDiseaseProbs[3],
-                            mosaicPromoted,
-                            countHealthy,
-                            countPodridao,
-                            countMoniliase,
-                            countVassoura,
-                            globalPassMs,
-                            mosaicMs,
-                            elapsed
-                        )
-                    )
-                }
-
-                PlantPhotoAnalysisResult(
-                    boxes = fusedBoxes,
-                    countHealthy = countHealthy,
-                    countDiseased = countDiseased,
-                    countPodridaoParda = countPodridao,
-                    countMoniliase = countMoniliase,
-                    countVassouraBruxa = countVassoura,
-                    imageWidthPx = imgW,
-                    imageHeightPx = imgH,
-                    inferenceTimeMs = elapsed
-                )
-            } finally {
-                if (!bitmap.isRecycled) {
-                    bitmap.recycle()
-                }
+            val fArr = sharedFloatArray!!
+            var outIdx = 0
+            for (px in pixels) {
+                fArr[outIdx++] = FLOAT_NORM_LUT[(px shr 16) and 0xFF]
+                fArr[outIdx++] = FLOAT_NORM_LUT[(px shr 8) and 0xFF]
+                fArr[outIdx++] = FLOAT_NORM_LUT[px and 0xFF]
             }
+
+            val inputBuf = sharedInputBuffer!!
+            val floatView = sharedFloatView!!
+            floatView.rewind()
+            floatView.put(fArr)
+            inputBuf.rewind()
+
+            val cOutBuf = countOutBuf!!
+            val dOutBuf = diseaseOutBuf!!
+            val dReadBuf = inputBuf.asReadOnlyBuffer().order(ByteOrder.nativeOrder())
+            dReadBuf.rewind()
+            dOutBuf.rewind()
+            cOutBuf.rewind()
+
+            // Executa contagem na workerExecutor e doença na sua thread proprietária (em paralelo quando 6+ núcleos)
+            if (Runtime.getRuntime().availableProcessors() >= 6) {
+                val diseaseFuture = diseaseWorkerExecutor.submit {
+                    diseaseInterpreter!!.run(dReadBuf, dOutBuf)
+                }
+                try {
+                    countInterpreter!!.run(inputBuf, cOutBuf)
+                } finally {
+                    diseaseFuture.get()
+                }
+            } else {
+                countInterpreter!!.run(inputBuf, cOutBuf)
+                diseaseWorkerExecutor.submit {
+                    diseaseInterpreter!!.run(dReadBuf, dOutBuf)
+                }.get()
+            }
+
+            val outCount = copyFlatBufferToMatrix(countOutFloatView!!, countOutMatrix!!)
+            val countTransposed = countOutShape[1] < countOutShape[2]
+            val countClasses = (minOf(countOutShape[1], countOutShape[2]) - 4).coerceAtLeast(1)
+            val decodedCount = YoloTfliteInterpreter.decodeAndNms(
+                outputMatrix = outCount,
+                numClasses = countClasses,
+                transposed = countTransposed,
+                geometry = geometry,
+                scoreThreshold = countThreshold,
+                maxResults = maxResults,
+                letterboxPixels = null,
+                applyDiseaseColorRefinement = false
+            )
+
+            val outDisease = copyFlatBufferToMatrix(diseaseOutFloatView!!, diseaseOutMatrix!!)
+            val diseaseTransposed = diseaseOutShape[1] < diseaseOutShape[2]
+            val diseaseClasses = (minOf(diseaseOutShape[1], diseaseOutShape[2]) - 4).coerceAtLeast(1)
+            val rawMaxDiseaseProbs = computeMaxDiseaseProbs(
+                matrix = outDisease,
+                numClasses = diseaseClasses,
+                transposed = diseaseTransposed
+            )
+            val globalDiseaseThresh = diseaseThreshold.coerceAtMost(DetectionConfig.GLOBAL_DISEASE_FLOOR)
+            val decodedDisease = YoloTfliteInterpreter.decodeAndNms(
+                outputMatrix = outDisease,
+                numClasses = diseaseClasses,
+                transposed = diseaseTransposed,
+                geometry = geometry,
+                scoreThreshold = globalDiseaseThresh,
+                maxResults = maxResults,
+                letterboxPixels = pixels,
+                applyDiseaseColorRefinement = true
+            )
+
+            val countingInputs = decodedCount.map {
+                DualModelFusionProcessor.FusionBoxInput(
+                    normLeft = it.normLeft,
+                    normTop = it.normTop,
+                    normRight = it.normRight,
+                    normBottom = it.normBottom,
+                    category = FruitHealthCategory.SADIO,
+                    confidence = it.confidence
+                )
+            }
+            val diseaseInputs = decodedDisease.map {
+                DualModelFusionProcessor.FusionBoxInput(
+                    normLeft = it.normLeft,
+                    normTop = it.normTop,
+                    normRight = it.normRight,
+                    normBottom = it.normBottom,
+                    category = it.category,
+                    confidence = it.confidence
+                )
+            }
+
+            val initialFused = DualModelFusionProcessor.fuse(
+                countingBoxes = countingInputs,
+                diseaseBoxes = diseaseInputs,
+                iouMinimo = DetectionConfig.FUSION_MIN_IOU,
+                diseaseMinConfidence = diseaseThreshold,
+                maxResults = maxResults,
+                cropFallbackClassifier = { box ->
+                    CacaoColorHeuristics.classificarRecorteDoencaCacau(
+                        bitmap,
+                        RectF(
+                            box.normLeft * imgW,
+                            box.normTop * imgH,
+                            box.normRight * imgW,
+                            box.normBottom * imgH
+                        )
+                    )
+                }
+            )
+
+            val globalPassMs = (System.currentTimeMillis() - tStart).coerceAtLeast(1L)
+            val mosaicStartMs = System.currentTimeMillis()
+            val (fusedBoxes, mosaicPromoted) = refineHealthyBoxesWithDiseaseMosaic(
+                bitmap = bitmap,
+                boxes = initialFused,
+                diseaseInterpreter = diseaseInterpreter!!,
+                dOutBuf = dOutBuf,
+                dOutFloatView = diseaseOutFloatView!!,
+                dOutMatrix = outDisease,
+                diseaseClasses = diseaseClasses,
+                diseaseTransposed = diseaseTransposed,
+                scoreThreshold = globalDiseaseThresh,
+                globalPassMs = globalPassMs
+            )
+            val mosaicMs = (System.currentTimeMillis() - mosaicStartMs).coerceAtLeast(0L)
+
+            val countHealthy = fusedBoxes.count { !it.category.isDiseased }
+            val countPodridao = fusedBoxes.count { it.category == FruitHealthCategory.PODRIDAO_PARDA }
+            val countMoniliase = fusedBoxes.count { it.category == FruitHealthCategory.MONILIASE }
+            val countVassoura = fusedBoxes.count { it.category == FruitHealthCategory.VASSOURA_BRUXA }
+            val countDiseased = countPodridao + countMoniliase + countVassoura
+            val elapsed = (System.currentTimeMillis() - tStart).coerceAtLeast(1L)
+            val backendTag = when {
+                countIsGpu && diseaseIsGpu -> "GPU"
+                countIsGpu || diseaseIsGpu -> "HYBRID"
+                else -> "CPU"
+            }
+
+            runCatching {
+                Log.i(
+                    "CacaoML",
+                    String.format(
+                        java.util.Locale.US,
+                        "backend=%s img=%dx%d countDet=%d globalDisDet=%d rawMax=[PP=%.2f, MO=%.2f, SA=%.2f, VB=%.2f] mosaicPromoted=%d final=[SA=%d, PP=%d, MO=%d, VB=%d] globalMs=%d mosaicMs=%d ms=%d",
+                        backendTag,
+                        imgW,
+                        imgH,
+                        decodedCount.size,
+                        decodedDisease.size,
+                        rawMaxDiseaseProbs[0],
+                        rawMaxDiseaseProbs[1],
+                        rawMaxDiseaseProbs[2],
+                        rawMaxDiseaseProbs[3],
+                        mosaicPromoted,
+                        countHealthy,
+                        countPodridao,
+                        countMoniliase,
+                        countVassoura,
+                        globalPassMs,
+                        mosaicMs,
+                        elapsed
+                    )
+                )
+            }
+
+            PlantPhotoAnalysisResult(
+                boxes = fusedBoxes,
+                countHealthy = countHealthy,
+                countDiseased = countDiseased,
+                countPodridaoParda = countPodridao,
+                countMoniliase = countMoniliase,
+                countVassouraBruxa = countVassoura,
+                imageWidthPx = imgW,
+                imageHeightPx = imgH,
+                inferenceTimeMs = elapsed
+            )
         }
     }
 
@@ -311,15 +366,17 @@ class TfliteFruitAnalysisEngine(
         bitmap: Bitmap,
         boxes: List<DetectedFruitBox>,
         diseaseInterpreter: Interpreter,
-        outDisease: Array<Array<FloatArray>>,
+        dOutBuf: ByteBuffer,
+        dOutFloatView: FloatBuffer,
+        dOutMatrix: Array<FloatArray>,
         diseaseClasses: Int,
         diseaseTransposed: Boolean,
         scoreThreshold: Float,
         globalPassMs: Long
     ): Pair<List<DetectedFruitBox>, Int> {
         val maxMosaicCrops = when {
-            globalPassMs <= 1200L -> 12
-            globalPassMs <= 2800L -> 4
+            globalPassMs <= DetectionConfig.MOSAIC_FAST_BUDGET_MS -> DetectionConfig.MOSAIC_FAST_MAX_CROPS
+            globalPassMs <= DetectionConfig.MOSAIC_MID_BUDGET_MS -> DetectionConfig.MOSAIC_MID_MAX_CROPS
             else -> 0
         }
         if (maxMosaicCrops == 0) return boxes to 0
@@ -328,8 +385,8 @@ class TfliteFruitAnalysisEngine(
             .filter { idx ->
                 val b = boxes[idx]
                 b.category == FruitHealthCategory.SADIO &&
-                    (b.normRight - b.normLeft) < 0.24f &&
-                    (b.normBottom - b.normTop) < 0.24f
+                    (b.normRight - b.normLeft) < DetectionConfig.MOSAIC_MAX_BOX_NORM_SPAN &&
+                    (b.normBottom - b.normTop) < DetectionConfig.MOSAIC_MAX_BOX_NORM_SPAN
             }
             .sortedByDescending { idx ->
                 val b = boxes[idx]
@@ -426,10 +483,14 @@ class TfliteFruitAnalysisEngine(
             floatView.rewind()
             floatView.put(fArr)
             inputBuf.rewind()
-            diseaseInterpreter.run(inputBuf, outDisease)
+            dOutBuf.rewind()
+            diseaseWorkerExecutor.submit {
+                diseaseInterpreter.run(inputBuf, dOutBuf)
+            }.get()
 
+            copyFlatBufferToMatrix(dOutFloatView, dOutMatrix)
             val mosaicDetections = YoloTfliteInterpreter.decodeAndNms(
-                outputMatrix = outDisease[0],
+                outputMatrix = dOutMatrix,
                 numClasses = diseaseClasses,
                 transposed = diseaseTransposed,
                 geometry = canvasGeometry,
@@ -452,7 +513,7 @@ class TfliteFruitAnalysisEngine(
                         DualModelFusionProcessor.iouNorm(
                             det.normLeft, det.normTop, det.normRight, det.normBottom,
                             slot.innerLeftNorm, slot.innerTopNorm, slot.innerRightNorm, slot.innerBottomNorm
-                        ) >= 0.12f
+                        ) >= DetectionConfig.MOSAIC_MIN_IOU
                     }
                     .maxByOrNull { it.confidence }
 
@@ -467,6 +528,18 @@ class TfliteFruitAnalysisEngine(
             }
         }
         return mutable to promoted
+    }
+
+    private fun copyFlatBufferToMatrix(
+        floatView: FloatBuffer,
+        matrix: Array<FloatArray>
+    ): Array<FloatArray> {
+        floatView.rewind()
+        for (r in matrix.indices) {
+            val row = matrix[r]
+            floatView.get(row, 0, row.size)
+        }
+        return matrix
     }
 
     private fun computeMaxDiseaseProbs(
@@ -494,22 +567,46 @@ class TfliteFruitAnalysisEngine(
 
     private fun releaseInternal() {
         runCatching { countInterpreter?.close() }
-        runCatching { diseaseInterpreter?.close() }
+        runCatching { countGpuDelegate?.close() }
         countInterpreter = null
-        diseaseInterpreter = null
+        countGpuDelegate = null
+        countIsGpu = false
+
+        runCatching {
+            diseaseWorkerExecutor.submit {
+                runCatching { diseaseInterpreter?.close() }
+                runCatching { diseaseGpuDelegate?.close() }
+                diseaseInterpreter = null
+                diseaseGpuDelegate = null
+                diseaseIsGpu = false
+            }.get(1500L, TimeUnit.MILLISECONDS)
+        }
+
         letterboxBitmap?.recycle()
         letterboxBitmap = null
         letterboxPixels = null
         sharedInputBuffer = null
         sharedFloatView = null
         sharedFloatArray = null
-        countOutput = null
-        diseaseOutput = null
+        countOutBuf = null
+        countOutFloatView = null
+        countOutMatrix = null
+        diseaseOutBuf = null
+        diseaseOutFloatView = null
+        diseaseOutMatrix = null
+        BitmapExifLoader.clearCache()
     }
 
-    private fun createInterpreter(assetName: String, numThreads: Int): Interpreter {
+    private data class LoadedModel(
+        val interpreter: Interpreter,
+        val gpuDelegate: GpuDelegate?,
+        val isGpu: Boolean
+    )
+
+    private fun loadModelOnCurrentThread(assetName: String, numThreads: Int): LoadedModel {
         val modelBuffer = loadMappedAsset(assetName)
-        return try {
+        tryCreateGpuInterpreter(assetName, modelBuffer)?.let { return it }
+        val cpuInterp = try {
             val opts = Interpreter.Options().apply {
                 setNumThreads(numThreads)
                 setUseXNNPACK(true)
@@ -520,6 +617,53 @@ class TfliteFruitAnalysisEngine(
                 setNumThreads(numThreads)
             }
             Interpreter(modelBuffer, fallbackOpts)
+        }
+        return LoadedModel(cpuInterp, null, isGpu = false)
+    }
+
+    private fun tryCreateGpuInterpreter(
+        assetName: String,
+        modelBuffer: MappedByteBuffer
+    ): LoadedModel? {
+        val prefs = context.getSharedPreferences(DetectionConfig.GPU_PREFS_NAME, Context.MODE_PRIVATE)
+        val guardKey = "gpu_$assetName"
+        if (!prefs.getString(guardKey, "").isNullOrEmpty()) return null
+
+        val compat = runCatching { CompatibilityList() }.getOrNull() ?: return null
+        if (!compat.isDelegateSupportedOnThisDevice) return null
+
+        prefs.edit().putString(guardKey, "trying").commit()
+        var delegate: GpuDelegate? = null
+        var interp: Interpreter? = null
+        return try {
+            val gpuOpts = compat.bestOptionsForThisDevice.apply {
+                setPrecisionLossAllowed(true)
+            }
+            delegate = GpuDelegate(gpuOpts)
+            interp = Interpreter(modelBuffer, Interpreter.Options().apply { addDelegate(delegate) })
+            if (interp.outputTensorCount != 1 || interp.getInputTensor(0).dataType() != DataType.FLOAT32) {
+                throw IllegalStateException("Modelo não elegível para GPU")
+            }
+            val inBuf = ByteBuffer.allocateDirect(interp.getInputTensor(0).numBytes()).order(ByteOrder.nativeOrder())
+            val outBuf = ByteBuffer.allocateDirect(interp.getOutputTensor(0).numBytes()).order(ByteOrder.nativeOrder())
+            interp.run(inBuf, outBuf) // Aquecimento
+            inBuf.rewind()
+            outBuf.rewind()
+            val t0 = System.nanoTime()
+            interp.run(inBuf, outBuf)
+            val warmMs = (System.nanoTime() - t0) / 1_000_000L
+            Log.i("CacaoML", "GPU warm-up $assetName: ${warmMs}ms")
+            if (warmMs > DetectionConfig.GPU_MAX_WARM_FRAME_MS) {
+                throw IllegalStateException("GPU lenta (${warmMs}ms)")
+            }
+            prefs.edit().remove(guardKey).commit()
+            LoadedModel(interp, delegate, isGpu = true)
+        } catch (t: Throwable) {
+            Log.w("CacaoML", "GPU indisponível para $assetName, usando CPU XNNPACK (${t.message})")
+            prefs.edit().putString(guardKey, "failed").commit()
+            runCatching { interp?.close() }
+            runCatching { delegate?.close() }
+            null
         }
     }
 
@@ -536,9 +680,8 @@ class TfliteFruitAnalysisEngine(
     }
 
     companion object {
-        const val ASSET_COUNT_MODEL = "detector.tflite"
-        const val ASSET_DISEASE_MODEL = "detector_doenca.tflite"
-        private const val MAX_MOSAIC_CROPS = 16
+        const val ASSET_COUNT_MODEL = DetectionConfig.ASSET_COUNT_MODEL
+        const val ASSET_DISEASE_MODEL = DetectionConfig.ASSET_DISEASE_MODEL
         private val FLOAT_NORM_LUT = FloatArray(256) { it / 255f }
     }
 }

@@ -27,9 +27,9 @@ object DualModelFusionProcessor {
     fun fuse(
         countingBoxes: List<FusionBoxInput>,
         diseaseBoxes: List<FusionBoxInput>,
-        iouMinimo: Float = 0.20f,
-        diseaseMinConfidence: Float = 0.25f,
-        maxResults: Int = 100,
+        iouMinimo: Float = DetectionConfig.FUSION_MIN_IOU,
+        diseaseMinConfidence: Float = DetectionConfig.DEFAULT_DISEASE_THRESHOLD,
+        maxResults: Int = DetectionConfig.MAX_RESULTS,
         cropFallbackClassifier: ((FusionBoxInput) -> FruitHealthCategory)? = null
     ): List<DetectedFruitBox> {
         if (countingBoxes.isEmpty()) {

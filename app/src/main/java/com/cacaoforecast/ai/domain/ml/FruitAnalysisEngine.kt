@@ -1,6 +1,7 @@
 package com.cacaoforecast.ai.domain.ml
 
 import android.net.Uri
+import com.cacaoforecast.ai.ml.DetectionConfig
 
 enum class FruitHealthCategory(val isDiseased: Boolean) {
     SADIO(isDiseased = false),
@@ -41,9 +42,9 @@ interface FruitAnalysisEngine {
     /** Analisa uma foto capturada executando contagem + doenças + fusão IoU em passo único. */
     suspend fun analyzePhoto(
         photoUri: Uri,
-        countThreshold: Float = 0.30f,
-        diseaseThreshold: Float = 0.25f,
-        maxResults: Int = 100
+        countThreshold: Float = DetectionConfig.DEFAULT_COUNT_THRESHOLD,
+        diseaseThreshold: Float = DetectionConfig.DEFAULT_DISEASE_THRESHOLD,
+        maxResults: Int = DetectionConfig.MAX_RESULTS
     ): Result<PlantPhotoAnalysisResult>
 
     /** Libera Interpreters e buffers diretos ao concluir ou sair da sessão de amostragem. */

@@ -145,8 +145,12 @@ object CacaoColorHeuristics {
         val endX = (x2 - bw * 0.2f).toInt().coerceIn(startX + 1, w)
         val startY = (y1 + bh * 0.2f).toInt().coerceIn(0, h - 1)
         val endY = (y2 - bh * 0.2f).toInt().coerceIn(startY + 1, h)
-        val stepY = ((endY - startY) / 16).coerceAtLeast(1)
-        val stepX = ((endX - startX) / 16).coerceAtLeast(1)
+        val cropW = (endX - startX).coerceAtLeast(1)
+        val cropH = (endY - startY).coerceAtLeast(1)
+        val cropPixels = IntArray(cropW * cropH)
+        bmp.getPixels(cropPixels, 0, cropW, startX, startY, cropW, cropH)
+        val stepY = (cropH / 16).coerceAtLeast(1)
+        val stepX = (cropW / 16).coerceAtLeast(1)
 
         var darkCount = 0
         var whiteSporeCount = 0
@@ -154,11 +158,12 @@ object CacaoColorHeuristics {
         var healthyGreenYellowCount = 0
         var count = 0
 
-        var y = startY
-        while (y < endY) {
-            var x = startX
-            while (x < endX) {
-                val px = bmp.getPixel(x, y)
+        var y = 0
+        while (y < cropH) {
+            val rowOffset = y * cropW
+            var x = 0
+            while (x < cropW) {
+                val px = cropPixels[rowOffset + x]
                 val r = ((px shr 16) and 0xFF) / 255f
                 val g = ((px shr 8) and 0xFF) / 255f
                 val b = (px and 0xFF) / 255f

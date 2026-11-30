@@ -28,6 +28,9 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             signingConfig = signingConfigs.getByName("debug")
+            ndk {
+                abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -93,8 +96,10 @@ dependencies {
     implementation(libs.androidx.concurrent.futures)
     implementation(libs.androidx.exifinterface)
 
-    // TensorFlow Lite runtime (sem task-vision para evitar conflito de support-api)
+    // TensorFlow Lite runtime + GPU delegate opcional (fallback automático para CPU XNNPACK)
     implementation(libs.tensorflow.lite)
+    implementation(libs.tensorflow.lite.gpu)
+    implementation(libs.tensorflow.lite.gpu.api)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

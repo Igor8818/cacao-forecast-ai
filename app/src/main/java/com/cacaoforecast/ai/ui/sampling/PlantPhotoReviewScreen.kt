@@ -69,6 +69,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cacaoforecast.ai.domain.ml.DetectedFruitBox
 import com.cacaoforecast.ai.domain.ml.FruitHealthCategory
 import com.cacaoforecast.ai.ml.BitmapExifLoader
+import com.cacaoforecast.ai.ml.DetectionConfig
 import com.cacaoforecast.ai.ui.theme.BoxHealthyColor
 import com.cacaoforecast.ai.ui.theme.BoxMoniliaseColor
 import com.cacaoforecast.ai.ui.theme.BoxPodridaoColor
@@ -106,17 +107,17 @@ fun PlantPhotoReviewScreen(
     LaunchedEffect(evaluationId, plantIndex, photoUriString) {
         viewModel.analyzeCapturedPhoto(evaluationId, plantIndex, photoUriString)
         previewBitmap = withContext(Dispatchers.IO) {
-            BitmapExifLoader.loadOrientedBitmap(context, Uri.parse(photoUriString), maxDim = 1280)
+            BitmapExifLoader.loadSharedOrientedBitmap(
+                context = context,
+                uri = Uri.parse(photoUriString),
+                maxDim = DetectionConfig.IMAGE_MAX_DECODE_DIM
+            )
         }
     }
 
     DisposableEffect(photoUriString) {
         onDispose {
-            val bmp = previewBitmap
             previewBitmap = null
-            if (bmp != null && !bmp.isRecycled) {
-                bmp.recycle()
-            }
         }
     }
 
@@ -163,8 +164,9 @@ fun PlantPhotoReviewScreen(
             ) {
                 val bmp = previewBitmap
                 if (bmp != null && !bmp.isRecycled) {
+                    val displayImageBitmap = remember(bmp) { bmp.asImageBitmap() }
                     Image(
-                        bitmap = bmp.asImageBitmap(),
+                        bitmap = displayImageBitmap,
                         contentDescription = "Foto da planta $plantIndex",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()

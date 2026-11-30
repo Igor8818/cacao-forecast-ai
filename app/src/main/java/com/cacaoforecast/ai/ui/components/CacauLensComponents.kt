@@ -278,18 +278,18 @@ fun OnboardingWelcomeCard(
 
             OnboardingStepRow(
                 step = "1",
-                title = "Cadastre a Fazenda e divida em Roças",
-                desc = "Informe área (ha), plantas (NPT) e use nossos presets de clones (CCN-51, Clonal, Comum)."
+                title = "Cadastre a Fazenda e as Roças",
+                desc = "Informe o tamanho da roça, quantos pés tem e escolha o tipo de cacau."
             )
             OnboardingStepRow(
                 step = "2",
-                title = "Fotografe a amostra de cacaueiros",
-                desc = "A IA conta frutos sadios e identifica Podridão Parda, Monilíase e Vassoura sem internet."
+                title = "Tire foto dos cacaueiros",
+                desc = "O celular conta os frutos bons e acha doenças direto na roça, sem internet."
             )
             OnboardingStepRow(
                 step = "3",
-                title = "Envie o PDF no WhatsApp ou exporte CSV",
-                desc = "Acompanhe perdas, compare Estimado vs. Real e receba alertas quarentenários."
+                title = "Veja quanto vai colher e mande no WhatsApp",
+                desc = "Acompanhe sacas, perdas, valor estimado e envie o relatório pronto em PDF."
             )
 
             Button(
@@ -311,7 +311,7 @@ fun OnboardingWelcomeCard(
             ) {
                 Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Entender termos (NPT, FA, NPF, NFS/NFT)")
+                Text("Como funciona o app (Ajuda)")
             }
         }
     }
