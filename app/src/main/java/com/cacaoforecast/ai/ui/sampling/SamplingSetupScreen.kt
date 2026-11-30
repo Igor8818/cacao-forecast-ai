@@ -342,7 +342,7 @@ fun SamplingSetupScreen(
                                 Icon(Icons.Default.CameraAlt, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    if (uiState.isPreparingEngine) "Preparando IA CacauLens..."
+                                    if (uiState.isPreparingEngine) "Preparando IA CacauForecast IA..."
                                     else "Recomeçar do Zero (${plot.npf} plantas)"
                                 )
                             }
@@ -366,7 +366,7 @@ fun SamplingSetupScreen(
                                             .width(22.dp)
                                     )
                                     Spacer(modifier = Modifier.width(10.dp))
-                                    Text("Preparando IA CacauLens...")
+                                    Text("Preparando IA CacauForecast IA...")
                                 } else {
                                     Icon(Icons.Default.CameraAlt, contentDescription = null)
                                     Spacer(modifier = Modifier.width(8.dp))

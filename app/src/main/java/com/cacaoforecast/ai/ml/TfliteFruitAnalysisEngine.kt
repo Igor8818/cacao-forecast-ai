@@ -36,6 +36,9 @@ class TfliteFruitAnalysisEngine(
         Thread(runnable, "cacao-ml-worker").apply { isDaemon = true }
     }
     private val workerDispatcher = workerExecutor.asCoroutineDispatcher()
+    private val diseaseWorkerExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "cacao-ml-disease-worker").apply { isDaemon = true }
+    }
 
     private var countInterpreter: Interpreter? = null
     private var diseaseInterpreter: Interpreter? = null
@@ -103,7 +106,7 @@ class TfliteFruitAnalysisEngine(
             }
 
             val tStart = System.currentTimeMillis()
-            val bitmap = BitmapExifLoader.loadOrientedBitmap(context, photoUri, maxDim = 1600)
+            val bitmap = BitmapExifLoader.loadOrientedBitmap(context, photoUri, maxDim = 1280)
                 ?: error("Não foi possível carregar a foto capturada.")
 
             try {
@@ -143,11 +146,23 @@ class TfliteFruitAnalysisEngine(
                 inputBuf.rewind()
 
                 val outCount = countOutput!!
-                countInterpreter!!.run(inputBuf, outCount)
-
-                inputBuf.rewind()
                 val outDisease = diseaseOutput!!
-                diseaseInterpreter!!.run(inputBuf, outDisease)
+                if (Runtime.getRuntime().availableProcessors() >= 6) {
+                    val diseaseReadBuf = inputBuf.asReadOnlyBuffer().order(ByteOrder.nativeOrder())
+                    diseaseReadBuf.rewind()
+                    val diseaseFuture = diseaseWorkerExecutor.submit {
+                        diseaseInterpreter!!.run(diseaseReadBuf, outDisease)
+                    }
+                    try {
+                        countInterpreter!!.run(inputBuf, outCount)
+                    } finally {
+                        diseaseFuture.get()
+                    }
+                } else {
+                    countInterpreter!!.run(inputBuf, outCount)
+                    inputBuf.rewind()
+                    diseaseInterpreter!!.run(inputBuf, outDisease)
+                }
 
                 val countShape = countInterpreter!!.getOutputTensor(0).shape()
                 val countTransposed = countShape[1] < countShape[2]
@@ -222,6 +237,8 @@ class TfliteFruitAnalysisEngine(
                     }
                 )
 
+                val globalPassMs = (System.currentTimeMillis() - tStart).coerceAtLeast(1L)
+                val mosaicStartMs = System.currentTimeMillis()
                 val (fusedBoxes, mosaicPromoted) = refineHealthyBoxesWithDiseaseMosaic(
                     bitmap = bitmap,
                     boxes = initialFused,
@@ -229,8 +246,10 @@ class TfliteFruitAnalysisEngine(
                     outDisease = outDisease,
                     diseaseClasses = diseaseClasses,
                     diseaseTransposed = diseaseTransposed,
-                    scoreThreshold = diseaseThreshold.coerceAtMost(0.16f)
+                    scoreThreshold = diseaseThreshold.coerceAtMost(0.16f),
+                    globalPassMs = globalPassMs
                 )
+                val mosaicMs = (System.currentTimeMillis() - mosaicStartMs).coerceAtLeast(0L)
 
                 val countHealthy = fusedBoxes.count { !it.category.isDiseased }
                 val countPodridao = fusedBoxes.count { it.category == FruitHealthCategory.PODRIDAO_PARDA }
@@ -244,7 +263,7 @@ class TfliteFruitAnalysisEngine(
                         "CacaoML",
                         String.format(
                             java.util.Locale.US,
-                            "img=%dx%d countDet=%d globalDisDet=%d rawMax=[PP=%.2f, MO=%.2f, SA=%.2f, VB=%.2f] mosaicPromoted=%d final=[SA=%d, PP=%d, MO=%d, VB=%d] ms=%d",
+                            "img=%dx%d countDet=%d globalDisDet=%d rawMax=[PP=%.2f, MO=%.2f, SA=%.2f, VB=%.2f] mosaicPromoted=%d final=[SA=%d, PP=%d, MO=%d, VB=%d] globalMs=%d mosaicMs=%d ms=%d",
                             imgW,
                             imgH,
                             decodedCount.size,
@@ -258,6 +277,8 @@ class TfliteFruitAnalysisEngine(
                             countPodridao,
                             countMoniliase,
                             countVassoura,
+                            globalPassMs,
+                            mosaicMs,
                             elapsed
                         )
                     )
@@ -283,9 +304,8 @@ class TfliteFruitAnalysisEngine(
     }
 
     /**
-     * 2º estágio em alta resolução (Mosaico 2×2): reavalia até 16 frutos ainda classificados como
-     * `SADIO` ampliando cada recorte para quadrantes de 320×320 px sobre o `DirectByteBuffer`
-     * compartilhado (zero alocação extra de memória), garantindo sensibilidade a lesões pequenas.
+     * 2º estágio em alta resolução (Mosaico 2×2): reavalia frutos pequenos/médios ainda
+     * classificados como `SADIO`, respeitando o orçamento de latência do aparelho para manter a UX ágil.
      */
     private fun refineHealthyBoxesWithDiseaseMosaic(
         bitmap: Bitmap,
@@ -294,15 +314,28 @@ class TfliteFruitAnalysisEngine(
         outDisease: Array<Array<FloatArray>>,
         diseaseClasses: Int,
         diseaseTransposed: Boolean,
-        scoreThreshold: Float
+        scoreThreshold: Float,
+        globalPassMs: Long
     ): Pair<List<DetectedFruitBox>, Int> {
+        val maxMosaicCrops = when {
+            globalPassMs <= 1200L -> 12
+            globalPassMs <= 2800L -> 4
+            else -> 0
+        }
+        if (maxMosaicCrops == 0) return boxes to 0
+
         val candidateIndices = boxes.indices
-            .filter { idx -> boxes[idx].category == FruitHealthCategory.SADIO }
+            .filter { idx ->
+                val b = boxes[idx]
+                b.category == FruitHealthCategory.SADIO &&
+                    (b.normRight - b.normLeft) < 0.24f &&
+                    (b.normBottom - b.normTop) < 0.24f
+            }
             .sortedByDescending { idx ->
                 val b = boxes[idx]
                 (b.normRight - b.normLeft) * (b.normBottom - b.normTop)
             }
-            .take(MAX_MOSAIC_CROPS)
+            .take(maxMosaicCrops)
 
         if (candidateIndices.isEmpty()) return boxes to 0
 
