@@ -67,11 +67,11 @@ O aplicativo tem **3 botões principais** na barra de baixo da tela, pensados pa
 - **Cadastro:** crie a fazenda e cadastre cada roça/quadra com área, número de pés, frutos por arroba e meta de fotos.
 - **Botão `Histórico` (Anotar quanto deu de verdade na barcaça):**
   - No dia das fotos, o fruto ainda está no pé — então o app calcula uma **previsão**.
-  - Semanas depois, quando o cacau dessa roça for colhido, fermentado, seco e pesado em arrobas, basta abrir a roça -> tocar em **`Histórico`** -> tocar em **`+ Informar Produção Real (@)`** e digitar quantas arrobas realmente deu.
+  - Semanas depois, quando o cacau dessa roça for colhido, fermentado, seco e pesado em arrobas, basta abrir a roça → tocar em **`Histórico`** → tocar em **`+ Informar Produção Real (@)`** e digitar quantas arrobas realmente deu.
   - O aplicativo compara na hora o **Previsto vs. Real** e calcula a diferença para ajudar a calibrar as próximas safras.
 
 ### B) `Amostrar` — Tirar as fotos na roça
-- Escolha a fazenda e toque na roça desejada -> **`Iniciar Amostragem`**.
+- Escolha a fazenda e toque na roça desejada → **`Iniciar Amostragem`**.
 - Tire as fotos das árvores até completar a meta (por exemplo, `20 de 20`), conferindo cada uma na tela de revisão.
 - Enquanto você caminha, as fotos temporárias ajudam na conferência e são limpas automaticamente ao finalizar a roça, não enchendo a memória do celular.
 
@@ -106,7 +106,7 @@ Use este roteiro rápido para conferir todas as funções funcionando juntas:
 - [ ] **1. Carregar exemplo ou cadastrar fazenda:** abrir a nuvem no topo e carregar a fazenda modelo **"Sempre Viva"** (ou cadastrar uma fazenda real e suas roças).
 - [ ] **2. Testar sem internet (Modo Avião):** desligar Wi-Fi e dados móveis do celular, abrir **`Amostrar`**, fotografar cacau ou selecionar fotos pela **`Galeria`** e conferir as caixas coloridas por doença.
 - [ ] **3. Conferir ajuste manual e rascunho:** tocar numa caixa para corrigir um fruto, voltar e testar **"Salvar rascunho e sair"**, depois tocar em **"Retomar"** para confirmar que nada se perdeu.
-- [ ] **4. Alternar entre "Só Cacau Bom" e "Tudo no Pé":** abrir **`Relatórios` -> `Resumo`** e ver os números mudando entre cacau aproveitável e carga total da árvore.
+- [ ] **4. Alternar entre "Só Cacau Bom" e "Tudo no Pé":** abrir **`Relatórios` → `Resumo`** e ver os números mudando entre cacau aproveitável e carga total da árvore.
 - [ ] **5. Simular preço em R$ e mandar PDF no WhatsApp:** digitar o valor da arroba no **`Resumo`** e clicar em **`Enviar Relatório PDF no WhatsApp`** para receber o documento no celular.
 - [ ] **6. Lançar Colheita Real e ver evolução:** entrar no **`Histórico`** de uma roça, informar um peso real colhido e conferir o gráfico de comparação na aba **`Cumulativo`**.
 - [ ] **7. Testar Cópia de Segurança:** salvar uma cópia no aparelho ou compartilhar no WhatsApp/Drive pelo ícone da nuvem.
