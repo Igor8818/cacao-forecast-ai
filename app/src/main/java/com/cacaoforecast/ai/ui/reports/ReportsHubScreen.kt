@@ -180,7 +180,7 @@ fun ReportsHubScreen(
                     onNavigateToFarms = onNavigateToFarms
                 )
 
-                else -> CumulativePlaceholderContent(
+                else -> CumulativeReportContent(
                     farms = farms,
                     selectedFarmId = filters.selectedFarmId ?: farms.firstOrNull()?.id,
                     plots = plots,

@@ -83,7 +83,7 @@ import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CumulativePlaceholderContent(
+fun CumulativeReportContent(
     farms: List<Farm>,
     selectedFarmId: Long?,
     plots: List<Plot>,
